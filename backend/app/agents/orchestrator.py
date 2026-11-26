@@ -30,6 +30,7 @@ from app.tools.tool_registry import ToolRegistry
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[ProgressUpdate], Awaitable[None] | None]
+StatePersistCallback = Callable[[ResearchState], Awaitable[None] | None]
 
 _TERMINAL_RUN_STATUSES = {"completed", "failed", "cancelled"}
 _TRANSIENT_ERROR_MARKERS = (
@@ -101,6 +102,7 @@ class AgentOrchestrator:
         max_task_retries: int = 2,
         retry_backoff_seconds: float = 0.25,
         store: dict[str, ResearchState] | None = None,
+        on_state_persist: StatePersistCallback | None = None,
     ) -> None:
         self.llm_service = llm_service
         self.registry = registry
@@ -124,6 +126,37 @@ class AgentOrchestrator:
         self._cancel_flags: dict[str, bool] = {}
         self._bg_tasks: dict[str, asyncio.Task[ResearchState]] = {}
         self._subscribers: dict[str, list[asyncio.Queue[ProgressUpdate | None]]] = {}
+        self._on_state_persist: StatePersistCallback | None = on_state_persist
+
+    def set_persistence_callback(
+        self,
+        callback: StatePersistCallback | None,
+    ) -> None:
+        """Register or replace the state persistence hook without coupling agents to DB."""
+        self._on_state_persist = callback
+
+    def load_state(self, state: ResearchState) -> ResearchState:
+        """Hydrate a previously persisted ResearchState into the active cache."""
+        self._states[state.research_id] = state
+        return state
+
+    def delete_state(self, research_id: str) -> bool:
+        """Remove a research run from active cache and cancel any running background task."""
+        self._cancel_flags[research_id] = True
+        bg_task = self._bg_tasks.pop(research_id, None)
+        if bg_task and not bg_task.done():
+            bg_task.cancel()
+        self._subscribers.pop(research_id, None)
+        self._cancel_flags.pop(research_id, None)
+        return self._states.pop(research_id, None) is not None
+
+    async def _persist_state(self, state: ResearchState) -> None:
+        """Invoke the external persistence callback if configured."""
+        if self._on_state_persist is None:
+            return
+        maybe_coro = self._on_state_persist(state)
+        if asyncio.iscoroutine(maybe_coro):
+            await maybe_coro
 
     def _select_specialist(self, tool_name: str) -> BaseResearchTaskAgent:
         if self.web_agent.supports_tool(tool_name):
@@ -231,6 +264,7 @@ class AgentOrchestrator:
         )
         state.progress_events.append(update)
         state.updated_at = datetime.now(timezone.utc)
+        await self._persist_state(state)
 
         for queue in list(self._subscribers.get(state.research_id, [])):
             await queue.put(update)
@@ -677,6 +711,8 @@ class AgentOrchestrator:
             if self._is_cancelled(research_id):
                 state.current_execution_status = "cancelled"
                 state.duration_ms = round((time.perf_counter() - workflow_started) * 1000, 2)
+                state.updated_at = datetime.now(timezone.utc)
+                await self._persist_state(state)
                 return state
 
             # Analyze collected evidence (bounded 1-step call within LLM budget).
@@ -717,6 +753,8 @@ class AgentOrchestrator:
             if self._is_cancelled(research_id):
                 state.current_execution_status = "cancelled"
                 state.duration_ms = round((time.perf_counter() - workflow_started) * 1000, 2)
+                state.updated_at = datetime.now(timezone.utc)
+                await self._persist_state(state)
                 return state
 
             # Generate final report (bounded 1-step call within LLM budget).
@@ -784,5 +822,10 @@ class AgentOrchestrator:
         except asyncio.CancelledError:
             state.current_execution_status = "cancelled"
             state.duration_ms = round((time.perf_counter() - workflow_started) * 1000, 2)
+            state.updated_at = datetime.now(timezone.utc)
+            try:
+                await self._persist_state(state)
+            except Exception as persist_exc:
+                logger.warning("Failed persisting cancelled state research_id=%s: %s", research_id, persist_exc)
             logger.info("Background research task cancelled: research_id=%s", research_id)
             raise

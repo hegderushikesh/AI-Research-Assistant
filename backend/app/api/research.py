@@ -40,6 +40,11 @@ from app.services.openalex_service import OpenAlexService, get_openalex_service
 from app.services.pdf_service import PDFReportService, get_pdf_report_service
 from app.services.pubmed_service import PubMedService, get_pubmed_service
 from app.services.research_http import ResearchAPIError
+from app.services.research_repository import (
+    DatabasePersistenceError,
+    ResearchRepository,
+    get_research_repository,
+)
 from app.services.semantic_scholar_service import (
     SemanticScholarService,
     get_semantic_scholar_service,
@@ -62,8 +67,9 @@ def get_agent_orchestrator(
     llm_service: OllamaLLMService = Depends(get_llm_service),
     registry: ToolRegistry = Depends(get_orchestrator_registry),
     settings: Settings = Depends(get_settings),
+    repository: ResearchRepository = Depends(get_research_repository),
 ) -> AgentOrchestrator:
-    """Provide an AgentOrchestrator sharing persistent in-memory run state."""
+    """Provide an AgentOrchestrator backed by SQLite persistence and active cache."""
     global _ORCHESTRATOR_SINGLETON
     if _ORCHESTRATOR_SINGLETON is None:
         _ORCHESTRATOR_SINGLETON = AgentOrchestrator(
@@ -74,8 +80,29 @@ def get_agent_orchestrator(
             max_llm_iterations=settings.orchestrator_max_llm_iterations,
             max_task_retries=settings.orchestrator_max_task_retries,
             store=_ORCHESTRATOR_STORE,
+            on_state_persist=repository.save_state,
         )
+    else:
+        _ORCHESTRATOR_SINGLETON.set_persistence_callback(repository.save_state)
     return _ORCHESTRATOR_SINGLETON
+
+
+def _resolve_research_state(
+    research_id: str,
+    orchestrator: AgentOrchestrator,
+    repository: ResearchRepository,
+) -> ResearchState:
+    """Resolve ResearchState from memory cache or fall back to SQLite persistence."""
+    try:
+        return orchestrator.get_state(research_id)
+    except ResearchRunNotFoundError as exc:
+        try:
+            persisted = repository.get_session_state(research_id)
+        except DatabasePersistenceError as db_exc:
+            raise HTTPException(status_code=500, detail=db_exc.message) from db_exc
+        if persisted is None:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return orchestrator.load_state(persisted)
 
 
 def _raise_http_for_research_error(exc: ResearchAPIError) -> None:
@@ -229,10 +256,17 @@ def list_registered_tools(
 def list_research_runs(
     limit: int = 25,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
 ) -> list[ResearchRunSummary]:
     """Return recent research sessions ordered by most recently updated."""
-    return [
-        ResearchRunSummary(
+    try:
+        persisted = repository.list_session_summaries(limit=limit)
+    except DatabasePersistenceError as exc:
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+
+    merged: dict[str, ResearchRunSummary] = {item.research_id: item for item in persisted}
+    for state in orchestrator.list_states(limit=limit):
+        merged[state.research_id] = ResearchRunSummary(
             research_id=state.research_id,
             original_question=state.original_question,
             current_execution_status=state.current_execution_status,
@@ -242,8 +276,9 @@ def list_research_runs(
             created_at=state.created_at,
             updated_at=state.updated_at,
         )
-        for state in orchestrator.list_states(limit=limit)
-    ]
+
+    ordered = sorted(merged.values(), key=lambda item: item.updated_at, reverse=True)
+    return ordered[: max(1, limit)]
 
 
 @router.post(
@@ -270,6 +305,8 @@ async def start_research_run(
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except PlanValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except DatabasePersistenceError as exc:
+        raise HTTPException(status_code=500, detail=exc.message) from exc
 
 
 @router.get(
@@ -285,12 +322,38 @@ async def start_research_run(
 def get_research_run(
     research_id: str,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
 ) -> ResearchState:
     """Fetch current ResearchState for polling by the frontend."""
+    return _resolve_research_state(research_id, orchestrator, repository)
+
+
+@router.delete(
+    "/{research_id}",
+    summary="Delete a research session from history",
+)
+@router.delete(
+    "/runs/{research_id}",
+    summary="Delete a research session and its persisted data",
+)
+def delete_research_run(
+    research_id: str,
+    orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
+) -> dict[str, object]:
+    """Delete a research session from memory cache and SQLite persistence."""
+    existed_in_memory = orchestrator.delete_state(research_id)
     try:
-        return orchestrator.get_state(research_id)
-    except ResearchRunNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        deleted_in_db = repository.delete_session(research_id)
+    except DatabasePersistenceError as exc:
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+
+    if not existed_in_memory and not deleted_in_db:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Research run '{research_id}' was not found.",
+        )
+    return {"research_id": research_id, "deleted": True}
 
 
 @router.patch(
@@ -307,8 +370,10 @@ async def update_research_plan(
     research_id: str,
     request: ResearchPlanUpdateRequest,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
 ) -> ResearchState:
     """Validate and save edits to an awaiting ResearchPlan."""
+    _resolve_research_state(research_id, orchestrator, repository)
     try:
         return await orchestrator.update_plan(research_id, request.plan)
     except ResearchRunNotFoundError as exc:
@@ -317,6 +382,8 @@ async def update_research_plan(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except PlanValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except DatabasePersistenceError as exc:
+        raise HTTPException(status_code=500, detail=exc.message) from exc
 
 
 @router.post(
@@ -333,9 +400,11 @@ async def approve_research_run(
     research_id: str,
     request: ResearchRunApproveRequest | None = None,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
 ) -> ResearchState:
     """Approve an awaiting plan and trigger coordinated task execution, analysis, and report."""
     body = request or ResearchRunApproveRequest()
+    _resolve_research_state(research_id, orchestrator, repository)
     try:
         return await orchestrator.approve_and_execute(
             research_id,
@@ -345,6 +414,8 @@ async def approve_research_run(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ResearchRunStateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except DatabasePersistenceError as exc:
+        raise HTTPException(status_code=500, detail=exc.message) from exc
 
 
 @router.post(
@@ -361,8 +432,10 @@ async def cancel_research_run(
     research_id: str,
     request: ResearchRunCancelRequest | None = None,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
 ) -> ResearchState:
     """Cancel an awaiting or active research run."""
+    _resolve_research_state(research_id, orchestrator, repository)
     try:
         return await orchestrator.cancel_research(
             research_id,
@@ -372,6 +445,8 @@ async def cancel_research_run(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ResearchRunStateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except DatabasePersistenceError as exc:
+        raise HTTPException(status_code=500, detail=exc.message) from exc
 
 
 @router.get(
@@ -382,12 +457,10 @@ async def cancel_research_run(
 def get_research_progress(
     research_id: str,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
 ) -> ResearchProgressResponse:
     """Return task progress, active counts, and timeline events."""
-    try:
-        state = orchestrator.get_state(research_id)
-    except ResearchRunNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    state = _resolve_research_state(research_id, orchestrator, repository)
 
     total_tasks = len(state.research_plan.tasks) if state.research_plan else 0
     completed_tasks = sum(
@@ -424,12 +497,10 @@ def get_research_progress(
 def get_research_report(
     research_id: str,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
 ) -> ResearchReport:
     """Return the generated final report once available."""
-    try:
-        state = orchestrator.get_state(research_id)
-    except ResearchRunNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    state = _resolve_research_state(research_id, orchestrator, repository)
 
     if state.final_report is None:
         raise HTTPException(
@@ -455,13 +526,11 @@ def get_research_report(
 def download_research_report_pdf(
     research_id: str,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
     pdf_service: PDFReportService = Depends(get_pdf_report_service),
 ) -> Response:
     """Render and return the final research report as an attachment PDF."""
-    try:
-        state = orchestrator.get_state(research_id)
-    except ResearchRunNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    state = _resolve_research_state(research_id, orchestrator, repository)
 
     if state.final_report is None:
         raise HTTPException(
@@ -495,13 +564,11 @@ async def stream_research_progress(
     request: Request,
     last_event_id: int | None = None,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    repository: ResearchRepository = Depends(get_research_repository),
 ):
     """Stream existing and live ProgressUpdate events via Server-Sent Events."""
-    try:
-        state = orchestrator.get_state(research_id)
-        queue = orchestrator.subscribe(research_id)
-    except ResearchRunNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    state = _resolve_research_state(research_id, orchestrator, repository)
+    queue = orchestrator.subscribe(research_id)
 
     header_last_id = request.headers.get("last-event-id")
     resume_after = last_event_id if last_event_id is not None else (
