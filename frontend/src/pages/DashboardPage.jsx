@@ -131,11 +131,10 @@ export function DashboardPage({
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                activeTab === tab.id
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${activeTab === tab.id
                   ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
                   : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-              }`}
+                }`}
             >
               {tab.label}
             </button>
@@ -164,7 +163,11 @@ export function DashboardPage({
       )}
 
       {(activeTab === 'all' || activeTab === 'report') && (
-        <FinalReportViewer report={activeRun.final_report} loading={isRunning || loadingReport} />
+        <FinalReportViewer
+          report={activeRun.final_report}
+          researchId={activeRun.research_id}
+          loading={isRunning || loadingReport}
+        />
       )}
 
       {(activeTab === 'all' || activeTab === 'sources') && (

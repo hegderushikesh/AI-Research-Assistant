@@ -2,9 +2,10 @@
 
 import asyncio
 import json
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from app.agents.orchestrator import (
     AgentOrchestrator,
@@ -36,6 +37,7 @@ from app.services.arxiv_service import ArxivService, get_arxiv_service
 from app.services.crossref_service import CrossrefService, get_crossref_service
 from app.services.llm_service import LLMServiceError, OllamaLLMService, get_llm_service
 from app.services.openalex_service import OpenAlexService, get_openalex_service
+from app.services.pdf_service import PDFReportService, get_pdf_report_service
 from app.services.pubmed_service import PubMedService, get_pubmed_service
 from app.services.research_http import ResearchAPIError
 from app.services.semantic_scholar_service import (
@@ -438,6 +440,46 @@ def get_research_report(
             ),
         )
     return state.final_report
+
+
+@router.get(
+    "/{research_id}/report/pdf",
+    summary="Download the final research report as a formatted PDF",
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+@router.get(
+    "/runs/{research_id}/report/pdf",
+    summary="Download the final research report as a formatted PDF",
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+def download_research_report_pdf(
+    research_id: str,
+    orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    pdf_service: PDFReportService = Depends(get_pdf_report_service),
+) -> Response:
+    """Render and return the final research report as an attachment PDF."""
+    try:
+        state = orchestrator.get_state(research_id)
+    except ResearchRunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if state.final_report is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Final report PDF is not ready yet "
+                f"(current status: '{state.current_execution_status}')."
+            ),
+        )
+
+    pdf_bytes = pdf_service.build_pdf(state)
+    slug = re.sub(r"[^a-z0-9]+", "-", state.final_report.title.lower()).strip("-")
+    filename = f"{slug[:60] or research_id}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get(

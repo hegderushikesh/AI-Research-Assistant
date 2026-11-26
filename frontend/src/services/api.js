@@ -383,6 +383,70 @@ export function getResearchReport(researchId) {
 }
 
 /**
+ * GET /api/research/{research_id}/report/pdf — Download the formatted PDF report.
+ *
+ * @param {string} researchId
+ * @param {string} [suggestedTitle]
+ * @returns {Promise<string>} Downloaded filename.
+ * @throws {ApiError}
+ */
+export async function downloadResearchReportPdf(researchId, suggestedTitle = '') {
+  const url = `${API_CONFIG.baseUrl}/api/research/${encodeURIComponent(researchId)}/report/pdf`
+  const controller = new AbortController()
+  const timerId = window.setTimeout(() => controller.abort(), API_CONFIG.timeoutMs)
+
+  let response
+  try {
+    response = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/pdf' },
+    })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('PDF download timed out while waiting for backend.', {
+        code: 'TIMEOUT',
+      })
+    }
+    throw new ApiError(
+      `Cannot connect to backend API at ${API_CONFIG.baseUrl}. Ensure FastAPI is running.`,
+      { code: 'NETWORK_ERROR' },
+    )
+  } finally {
+    window.clearTimeout(timerId)
+  }
+
+  if (!response.ok) {
+    let detail = `PDF download failed with HTTP ${response.status}`
+    try {
+      const payload = await response.json()
+      if (payload?.detail) detail = String(payload.detail)
+    } catch {
+      // Ignore non-JSON error body.
+    }
+    throw new ApiError(detail, { status: response.status, code: 'HTTP_ERROR' })
+  }
+
+  const blob = await response.blob()
+  const slug = (suggestedTitle || researchId || 'research-report')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '')
+  const filename = `${slug || 'research-report'}.pdf`
+
+  const blobUrl = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = blobUrl
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(blobUrl)
+
+  return filename
+}
+
+/**
  * Subscribe to live SSE progress updates for an active research session with
  * automatic exponential-backoff reconnection and terminal-event cleanup.
  *
