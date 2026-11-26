@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { fetchHealthStatus } from '../services/healthService'
+import { fetchHealthStatus } from '../services/api'
 
 /**
  * Hook that retrieves and refreshes backend health status.

@@ -8,6 +8,7 @@ from app.agents.base_research_agent import BaseResearchTaskAgent
 from app.schemas.plan import ResearchTask
 from app.schemas.research import ResearchSource
 from app.schemas.research_state import AcademicResearchResult, RankedAcademicPaper
+from app.services.deduplication_service import deduplicate_sources
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -37,19 +38,14 @@ class AcademicResearchAgent(BaseResearchTaskAgent):
 
     agent_name = "academic_research_agent"
     supported_tools = frozenset(
-        {"arxiv_search", "semantic_scholar_search", "crossref_search"}
+        {
+            "arxiv_search",
+            "openalex_search",
+            "crossref_search",
+            "pubmed_search",
+            "semantic_scholar_search",
+        }
     )
-
-    @staticmethod
-    def _dedup_key(source: ResearchSource) -> str:
-        """Build canonical deduplication key prioritizing DOI, external_id, URL, then title."""
-        if source.doi:
-            return f"doi:{source.doi.strip().lower()}"
-        if source.url:
-            return f"url:{source.url.strip().rstrip('/').lower()}"
-        if source.external_id:
-            return f"id:{source.source_type}:{source.external_id.strip().lower()}"
-        return f"title:{source.title.strip().lower()}"
 
     @staticmethod
     def score_relevance(source: ResearchSource, query_text: str) -> float:
@@ -85,17 +81,7 @@ class AcademicResearchAgent(BaseResearchTaskAgent):
         query_text: str,
     ) -> tuple[list[RankedAcademicPaper], list[ResearchSource], int]:
         """Deduplicate retrieved papers while preserving original metadata, then rank."""
-        seen: set[str] = set()
-        unique: list[ResearchSource] = []
-        duplicates_removed = 0
-
-        for src in sources:
-            key = self._dedup_key(src)
-            if key in seen:
-                duplicates_removed += 1
-                continue
-            seen.add(key)
-            unique.append(src)
+        unique, duplicates_removed = deduplicate_sources(sources)
 
         scored = sorted(
             unique,
@@ -161,6 +147,24 @@ class AcademicResearchAgent(BaseResearchTaskAgent):
             )
             if arxiv_res.success:
                 combined_sources.extend(_parse_sources(arxiv_res.data))
+
+        if self.registry.has_tool("openalex_search"):
+            tools_queried.append("openalex_search")
+            oa_res = await self.registry.execute_tool(
+                "openalex_search",
+                {"query": query, "per_page": max_results},
+            )
+            if oa_res.success:
+                combined_sources.extend(_parse_sources(oa_res.data))
+
+        if self.registry.has_tool("pubmed_search"):
+            tools_queried.append("pubmed_search")
+            pm_res = await self.registry.execute_tool(
+                "pubmed_search",
+                {"query": query, "max_results": max_results},
+            )
+            if pm_res.success:
+                combined_sources.extend(_parse_sources(pm_res.data))
 
         if self.registry.has_tool("semantic_scholar_search"):
             tools_queried.append("semantic_scholar_search")

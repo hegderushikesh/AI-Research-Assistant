@@ -30,8 +30,11 @@ class Settings(BaseSettings):
     ollama_max_tool_iterations: int = 5
 
     tavily_api_key: str | None = None
+    openalex_api_key: str | None = None
+    pubmed_email: str | None = None
     semantic_scholar_api_key: str | None = None
     crossref_mailto: str | None = None
+    arxiv_min_interval_seconds: float = 3.0
     research_api_timeout_seconds: float = 15.0
     research_api_max_retries: int = 2
     research_cache_ttl_seconds: int = 300

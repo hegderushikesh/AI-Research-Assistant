@@ -4,32 +4,54 @@ import {
   Bot,
   CheckCircle2,
   Cpu,
+  Radio,
   Wrench,
 } from 'lucide-react'
 import { formatDuration, formatTimestamp } from '../utils/formatters'
 import { StatusBadge } from './StatusBadge'
 
-function resolveActiveAgent(state) {
+function resolveActiveAgent(state, activeAgent) {
+  if (activeAgent) return activeAgent.replace(/_/g, ' ')
   if (!state) return 'Idle'
   const status = state.current_execution_status
-  if (status === 'planning') return 'Planning Agent'
-  if (status === 'awaiting_approval') return 'Waiting for User Approval'
-  if (status === 'analyzing') return 'Analysis Agent'
-  if (status === 'generating_report') return 'Report Generation Agent'
+  if (status === 'planning') return 'planning agent'
+  if (status === 'awaiting_approval') return 'waiting for approval'
+  if (status === 'analyzing') return 'analysis agent'
+  if (status === 'generating_report') return 'report generation agent'
   if (status === 'running') {
     const runningTask = Object.values(state.task_results || {}).find(
       (rec) => rec.status === 'running',
     )
     if (runningTask) return runningTask.agent_name.replace(/_/g, ' ')
-    return 'Research Task Agents'
+    return 'research task agents'
   }
-  if (status === 'completed') return 'Orchestrator Complete'
-  if (status === 'cancelled') return 'Cancelled'
-  if (status === 'failed') return 'Failed'
+  if (status === 'completed') return 'orchestrator complete'
+  if (status === 'cancelled') return 'cancelled'
+  if (status === 'failed') return 'failed'
   return status
 }
 
-export function AgentActivityTimeline({ state }) {
+const STREAM_BADGE = {
+  connected: {
+    label: 'Live SSE',
+    cls: 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300',
+  },
+  connecting: {
+    label: 'Connecting SSE',
+    cls: 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300',
+  },
+  reconnecting: {
+    label: 'Reconnecting...',
+    cls: 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-300',
+  },
+}
+
+export function AgentActivityTimeline({
+  state,
+  streamStatus = 'idle',
+  activeAgent = null,
+  activeTool = null,
+}) {
   if (!state) return null
 
   const taskRecords = Object.values(state.task_results || {})
@@ -38,6 +60,7 @@ export function AgentActivityTimeline({ state }) {
   const progressPercent =
     latestEvent?.progress_percent ??
     (state.current_execution_status === 'completed' ? 100 : 0)
+  const streamMeta = STREAM_BADGE[streamStatus]
 
   return (
     <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
@@ -48,15 +71,29 @@ export function AgentActivityTimeline({ state }) {
             <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
               Agent Activity
             </h2>
+            {streamMeta && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${streamMeta.cls}`}
+              >
+                <Radio className="h-3 w-3" />
+                {streamMeta.label}
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-500 dark:text-zinc-400">
             <span className="inline-flex items-center gap-1.5">
               <Bot className="h-3.5 w-3.5" />
               <span className="capitalize font-medium text-zinc-800 dark:text-zinc-200">
-                {resolveActiveAgent(state)}
+                {resolveActiveAgent(state, activeAgent)}
               </span>
             </span>
+            {activeTool && (
+              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-blue-600 dark:text-blue-400">
+                <Wrench className="h-3 w-3" />
+                {activeTool}
+              </span>
+            )}
             <span className="inline-flex items-center gap-1">
               <Wrench className="h-3.5 w-3.5" />
               {state.total_tool_calls} tool call{state.total_tool_calls === 1 ? '' : 's'}
@@ -150,19 +187,41 @@ export function AgentActivityTimeline({ state }) {
 
         <div className="p-4 space-y-2.5">
           <h3 className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            Timeline
+            Live Event Stream
           </h3>
           {events.length === 0 ? (
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
               Waiting for orchestrator events...
             </p>
           ) : (
-            <ol className="space-y-2 max-h-64 overflow-y-auto pr-1">
+            <ol className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
               {events.map((evt, idx) => (
-                <li key={`${evt.timestamp}-${idx}`} className="flex items-start gap-2.5 text-xs">
+                <li
+                  key={`${evt.event_id || idx}-${evt.timestamp}`}
+                  className="flex items-start gap-2.5 text-xs"
+                >
                   <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 shrink-0 text-zinc-400 dark:text-zinc-500" />
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {evt.event && (
+                        <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:text-zinc-300">
+                          {evt.event}
+                        </span>
+                      )}
+                      {evt.tool && (
+                        <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 dark:text-zinc-200">
+                          {evt.tool}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-zinc-800 dark:text-zinc-200">{evt.message}</p>
+                    {evt.findings_summary && evt.findings_summary.length > 0 && (
+                      <ul className="list-disc pl-4 text-[11px] text-zinc-500 dark:text-zinc-400 space-y-0.5">
+                        {evt.findings_summary.map((line, lineIdx) => (
+                          <li key={`${line}-${lineIdx}`}>{line}</li>
+                        ))}
+                      </ul>
+                    )}
                     <p className="text-[11px] text-zinc-400 dark:text-zinc-500">
                       {formatTimestamp(evt.timestamp)} · {evt.status.replace(/_/g, ' ')}
                     </p>

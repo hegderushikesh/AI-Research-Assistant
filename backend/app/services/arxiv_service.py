@@ -1,17 +1,23 @@
-"""arXiv Atom API integration service."""
+"""arXiv Atom API integration service with rate-limit throttling."""
 
+import asyncio
 import json
+import logging
+import time
 from typing import Literal
 import xml.etree.ElementTree as ET
 
 from fastapi import Depends
 
 from app.core.config import Settings, get_settings
-from app.schemas.research import ResearchSearchResult, ResearchSource
+from app.schemas.research import ResearchSearchResult
 from app.services.research_http import ResearchAPIError, TTLCache, request_with_retry
+from app.services.source_normalizer import ATOM_NS, normalize_arxiv_entry
+from app.services.source_validator import filter_valid_sources
+
+logger = logging.getLogger(__name__)
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
-ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 
 _arxiv_cache = TTLCache(ttl_seconds=300, max_size=128)
 
@@ -26,11 +32,26 @@ class ArxivService:
         *,
         timeout_seconds: float = 15.0,
         max_retries: int = 2,
+        min_interval_seconds: float = 3.0,
         cache: TTLCache | None = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
+        self.min_interval_seconds = max(0.0, min_interval_seconds)
         self.cache = cache if cache is not None else _arxiv_cache
+        self._rate_lock = asyncio.Lock()
+        self._last_request_at = 0.0
+
+    async def _respect_rate_limit(self) -> None:
+        """Respect arXiv API etiquette (minimum interval between live requests)."""
+        if self.min_interval_seconds <= 0:
+            return
+        async with self._rate_lock:
+            now = time.monotonic()
+            elapsed = now - self._last_request_at
+            if self._last_request_at > 0 and elapsed < self.min_interval_seconds:
+                await asyncio.sleep(self.min_interval_seconds - elapsed)
+            self._last_request_at = time.monotonic()
 
     async def search(
         self,
@@ -49,6 +70,8 @@ class ArxivService:
         if cached_result is not None:
             return cached_result.model_copy(update={"cached": True})
 
+        logger.info("Querying arXiv API: query=%r max_results=%d", clean_query, max_results)
+        await self._respect_rate_limit()
         response = await request_with_retry(
             provider=self.provider,
             method="GET",
@@ -72,59 +95,19 @@ class ArxivService:
                 f"Failed to parse arXiv XML response: {exc}",
             ) from exc
 
-        sources: list[ResearchSource] = []
+        normalized = []
         for entry in root.findall("atom:entry", ATOM_NS):
-            entry_url = (entry.findtext("atom:id", default="", namespaces=ATOM_NS) or "").strip() or None
-            title = " ".join(
-                (entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").split()
-            )
-            if not title and not entry_url:
-                continue
+            src = normalize_arxiv_entry(entry)
+            if src is not None:
+                normalized.append(src)
 
-            abstract = " ".join(
-                (entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "").split()
-            ) or None
-            published = (
-                entry.findtext("atom:published", default="", namespaces=ATOM_NS) or ""
-            ).strip() or None
-            published_year = (
-                int(published[:4]) if published and len(published) >= 4 and published[:4].isdigit() else None
-            )
-
-            authors = [
-                name
-                for author in entry.findall("atom:author", ATOM_NS)
-                if (name := (author.findtext("atom:name", default="", namespaces=ATOM_NS) or "").strip())
-            ]
-
-            pdf_url = None
-            for link in entry.findall("atom:link", ATOM_NS):
-                if link.attrib.get("title") == "pdf":
-                    pdf_url = link.attrib.get("href")
-                    break
-
-            arxiv_id = entry_url.rsplit("/", 1)[-1] if entry_url else None
-            sources.append(
-                ResearchSource(
-                    source_type="arxiv",
-                    title=title or "Untitled arXiv Paper",
-                    url=entry_url,
-                    pdf_url=pdf_url,
-                    abstract=abstract,
-                    snippet=abstract[:300] if abstract else None,
-                    authors=authors,
-                    published_date=published,
-                    published_year=published_year,
-                    external_id=arxiv_id,
-                )
-            )
-
+        valid_sources, _ = filter_valid_sources(normalized, provider=self.provider)
         result = ResearchSearchResult(
             provider="arxiv",
             query=clean_query,
-            total_results=len(sources),
+            total_results=len(valid_sources),
             cached=False,
-            sources=sources,
+            sources=valid_sources,
         )
         self.cache.set(cache_key, result)
         return result
@@ -137,5 +120,6 @@ def get_arxiv_service(settings: Settings = Depends(get_settings)) -> ArxivServic
     return ArxivService(
         timeout_seconds=settings.research_api_timeout_seconds,
         max_retries=settings.research_api_max_retries,
+        min_interval_seconds=settings.arxiv_min_interval_seconds,
         cache=_arxiv_cache,
     )

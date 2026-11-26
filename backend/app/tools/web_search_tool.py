@@ -56,6 +56,7 @@ class WebSearchTool(BaseTool):
                 search_depth=params.search_depth,
                 topic=params.topic,
                 include_published_date=True,
+                allow_fallback=True,
             )
             return result.model_dump()
         except ResearchAPIError as exc:

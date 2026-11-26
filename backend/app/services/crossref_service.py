@@ -1,38 +1,22 @@
 """Crossref Works REST API integration service."""
 
 import json
+import logging
 from typing import Any
 
 from fastapi import Depends
 
 from app.core.config import Settings, get_settings
-from app.schemas.research import ResearchSearchResult, ResearchSource
+from app.schemas.research import ResearchSearchResult
 from app.services.research_http import ResearchAPIError, TTLCache, request_with_retry
+from app.services.source_normalizer import normalize_crossref_work
+from app.services.source_validator import filter_valid_sources
+
+logger = logging.getLogger(__name__)
 
 CROSSREF_WORKS_URL = "https://api.crossref.org/works"
 
 _crossref_cache = TTLCache(ttl_seconds=300, max_size=128)
-
-
-def _extract_publication_date(item: dict[str, Any]) -> tuple[str | None, int | None]:
-    """Extract ISO-like date string and year from Crossref date-parts."""
-    for field in ("published", "published-print", "published-online", "issued"):
-        date_obj = item.get(field)
-        if not isinstance(date_obj, dict):
-            continue
-        date_parts = date_obj.get("date-parts")
-        if not (isinstance(date_parts, list) and date_parts and isinstance(date_parts[0], list)):
-            continue
-        parts = [p for p in date_parts[0] if isinstance(p, int)]
-        if not parts:
-            continue
-        year = parts[0]
-        if len(parts) >= 3:
-            return f"{parts[0]:04d}-{parts[1]:02d}-{parts[2]:02d}", year
-        if len(parts) == 2:
-            return f"{parts[0]:04d}-{parts[1]:02d}", year
-        return f"{parts[0]:04d}", year
-    return None, None
 
 
 class CrossrefService:
@@ -52,53 +36,6 @@ class CrossrefService:
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.cache = cache if cache is not None else _crossref_cache
-
-    @staticmethod
-    def _normalize_work(item: dict[str, Any]) -> ResearchSource | None:
-        """Convert a Crossref work JSON object into a normalized ResearchSource."""
-        titles = item.get("title") or []
-        doi = item.get("DOI")
-        title = titles[0].strip() if titles and isinstance(titles[0], str) else ""
-        if not title and not doi:
-            return None
-
-        containers = item.get("container-title") or []
-        journal = containers[0].strip() if containers and isinstance(containers[0], str) else None
-
-        authors: list[str] = []
-        for author in item.get("author") or []:
-            if not isinstance(author, dict):
-                continue
-            full_name = " ".join(
-                part.strip()
-                for part in (author.get("given"), author.get("family"))
-                if isinstance(part, str) and part.strip()
-            )
-            if not full_name and isinstance(author.get("name"), str):
-                full_name = author["name"].strip()
-            if full_name:
-                authors.append(full_name)
-
-        published_date, published_year = _extract_publication_date(item)
-
-        return ResearchSource(
-            source_type="crossref",
-            title=title or doi or "Untitled Crossref Record",
-            url=item.get("URL"),
-            authors=authors,
-            published_date=published_date,
-            published_year=published_year,
-            journal=journal,
-            publisher=item.get("publisher"),
-            doi=doi,
-            external_id=doi,
-            citation_count=item.get("is-referenced-by-count"),
-            raw_metadata={
-                key: item[key]
-                for key in ("type", "volume", "issue", "page")
-                if item.get(key) is not None
-            },
-        )
 
     async def search(
         self,
@@ -126,6 +63,7 @@ class CrossrefService:
         if self.mailto:
             headers["User-Agent"] = f"AIResearchAssistant/0.1.0 (mailto:{self.mailto})"
 
+        logger.info("Querying Crossref API: query=%r doi=%r rows=%d", clean_query, clean_doi, rows)
         if clean_doi:
             params: dict[str, Any] = {"mailto": self.mailto} if self.mailto else {}
             try:
@@ -172,20 +110,19 @@ class CrossrefService:
                     f"Invalid JSON from Crossref: {exc}",
                 ) from exc
 
-        sources: list[ResearchSource] = []
+        normalized = []
         for item in raw_items:
-            if not isinstance(item, dict):
-                continue
-            normalized = self._normalize_work(item)
-            if normalized is not None:
-                sources.append(normalized)
+            src = normalize_crossref_work(item)
+            if src is not None:
+                normalized.append(src)
 
+        valid_sources, _ = filter_valid_sources(normalized, provider=self.provider)
         result = ResearchSearchResult(
             provider="crossref",
             query=display_query,
-            total_results=len(sources),
+            total_results=len(valid_sources),
             cached=False,
-            sources=sources,
+            sources=valid_sources,
         )
         self.cache.set(cache_key, result)
         return result

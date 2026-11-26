@@ -81,14 +81,21 @@ class TaskExecutionRecord(BaseModel):
 class ProgressUpdate(BaseModel):
     """Structured progress update emitted for frontend polling or SSE streaming."""
 
+    event_id: int = 0
+    event: str = "progress"
     research_id: str
     status: ExecutionStatus
     message: str
+    agent: str | None = None
+    tool: str | None = None
     task_id: str | None = None
     task_status: TaskStatus | None = None
     completed_tasks: int = 0
     total_tasks: int = 0
     progress_percent: float = 0.0
+    sources_added: list[ResearchSource] = Field(default_factory=list)
+    findings_summary: list[str] = Field(default_factory=list)
+    error: str | None = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -221,3 +228,19 @@ class ResearchRunSummary(BaseModel):
     duration_ms: float | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class ResearchProgressResponse(BaseModel):
+    """Lightweight progress snapshot returned by GET /api/research/{research_id}/progress."""
+
+    research_id: str
+    current_execution_status: ExecutionStatus
+    completed_tasks: int
+    total_tasks: int
+    progress_percent: float
+    total_tool_calls: int
+    total_llm_iterations: int
+    duration_ms: float | None = None
+    task_results: dict[str, TaskExecutionRecord] = Field(default_factory=dict)
+    errors: list[str] = Field(default_factory=list)
+    progress_events: list[ProgressUpdate] = Field(default_factory=list)

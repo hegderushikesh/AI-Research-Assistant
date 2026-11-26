@@ -95,8 +95,9 @@ def test_default_registry_contains_all_research_tools():
     assert set(registry.list_tools()) == {
         "web_search",
         "arxiv_search",
-        "semantic_scholar_search",
+        "openalex_search",
         "crossref_search",
+        "pubmed_search",
     }
 
 
@@ -158,7 +159,9 @@ async def test_arxiv_tool_parses_atom_xml(monkeypatch: pytest.MonkeyPatch):
     from app.services.arxiv_service import ArxivService
 
     registry = ToolRegistry()
-    ArxivTool(service=ArxivService(cache=TTLCache(ttl_seconds=0))).register(registry)
+    ArxivTool(
+        service=ArxivService(min_interval_seconds=0.0, cache=TTLCache(ttl_seconds=0))
+    ).register(registry)
 
     res = await registry.execute_tool("arxiv_search", {"query": "RAG", "max_results": 1})
     assert res.success is True
@@ -188,7 +191,11 @@ async def test_web_semantic_scholar_and_crossref_tools(monkeypatch: pytest.Monke
         )
 
     _patch_httpx(monkeypatch, "app.services.research_http", tavily_handler)
-    tavily_service = TavilyService(api_key="tvly-test-key", cache=TTLCache(ttl_seconds=0))
+    tavily_service = TavilyService(
+        api_key="tvly-test-key",
+        cache=TTLCache(ttl_seconds=0),
+        circuit_state={},
+    )
     web_res = await WebSearchTool(service=tavily_service).run({"query": "FastAPI", "max_results": 2})
     assert web_res.success is True
     assert web_res.data["provider"] == "tavily"

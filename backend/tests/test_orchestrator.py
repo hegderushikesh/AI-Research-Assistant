@@ -489,3 +489,88 @@ def test_orchestrator_http_endpoints_and_sse_stream():
         assert updated.json()["research_plan"]["research_goal"] == "Updated research goal by user"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_canonical_research_api_endpoints():
+    registry = ToolRegistry()
+    StubArxivTool().register(registry)
+    StubWebTool().register(registry)
+    StubSemanticScholarTool().register(registry)
+
+    orchestrator = AgentOrchestrator(
+        MockStructuredLLM(_build_three_task_plan()),
+        registry,
+        retry_backoff_seconds=0.0,
+    )
+    app.dependency_overrides[get_agent_orchestrator] = lambda: orchestrator
+
+    try:
+        client = TestClient(app)
+
+        # 1. POST /api/research
+        created = client.post("/api/research", json={"question": "Compare RAG systems"})
+        assert created.status_code == 200
+        research_id = created.json()["research_id"]
+
+        # 2. GET /api/research/{id}
+        fetched = client.get(f"/api/research/{research_id}")
+        assert fetched.status_code == 200
+        assert fetched.json()["current_execution_status"] == "awaiting_approval"
+
+        # 7 (early). GET /api/research/{id}/report returns 409 before completion
+        early_report = client.get(f"/api/research/{research_id}/report")
+        assert early_report.status_code == 409
+
+        # 3. POST /api/research/{id}/approve
+        approved = client.post(
+            f"/api/research/{research_id}/approve",
+            json={"background": False},
+        )
+        assert approved.status_code == 200
+        assert approved.json()["current_execution_status"] == "completed"
+
+        # 5. GET /api/research/{id}/progress
+        progress = client.get(f"/api/research/{research_id}/progress")
+        assert progress.status_code == 200
+        assert progress.json()["progress_percent"] == 100.0
+        assert progress.json()["completed_tasks"] == 3
+
+        # 7. GET /api/research/{id}/report
+        report = client.get(f"/api/research/{research_id}/report")
+        assert report.status_code == 200
+        assert report.json()["title"] == "RAG Architecture Synthesis"
+
+        # 4. POST /api/research/{id}/cancel on an awaiting session
+        created2 = client.post("/api/research", json={"question": "Cancel session check"})
+        research_id_2 = created2.json()["research_id"]
+        cancelled = client.post(f"/api/research/{research_id_2}/cancel", json={"note": "Abort"})
+        assert cancelled.status_code == 200
+        assert cancelled.json()["current_execution_status"] == "cancelled"
+
+        # 6. GET /api/research/history
+        history = client.get("/api/research/history")
+        assert history.status_code == 200
+        ids = {item["research_id"] for item in history.json()}
+        assert {research_id, research_id_2}.issubset(ids)
+
+        # SSE stream emits structured events, IDs, sources_added, and supports Last-Event-ID resume.
+        sse_full = client.get(f"/api/research/{research_id}/stream")
+        assert sse_full.status_code == 200
+        assert "id: 1\n" in sse_full.text
+        assert '"event": "agent_started"' in sse_full.text
+        assert '"event": "tool_called"' in sse_full.text
+        assert '"event": "task_completed"' in sse_full.text
+        assert '"event": "report_generation_started"' in sse_full.text
+        assert '"event": "research_completed"' in sse_full.text
+        assert '"thinking"' not in sse_full.text
+
+        total_events = len(progress.json()["progress_events"])
+        sse_resumed = client.get(
+            f"/api/research/{research_id}/stream",
+            headers={"Last-Event-ID": str(total_events - 1)},
+        )
+        assert sse_resumed.status_code == 200
+        assert f"id: {total_events}\n" in sse_resumed.text
+        assert "id: 1\n" not in sse_resumed.text
+    finally:
+        app.dependency_overrides.clear()

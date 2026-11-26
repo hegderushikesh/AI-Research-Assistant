@@ -97,7 +97,15 @@ class PlanningAgent:
             "dependencies must be acyclic.\n"
             "8. Set every task's 'status' to 'pending'.\n"
             "9. For simple questions, create 1-2 focused tasks; for complex questions, decompose "
-            "into complementary subtasks without redundant/duplicate queries on the same tool."
+            "into complementary subtasks without redundant/duplicate queries on the same tool.\n"
+            "10. Choose ONLY the 2-3 most relevant tools based on domain — never invoke all tools unnecessarily:\n"
+            "   - Biomedical, clinical, disease, or cancer research -> use pubmed_search, openalex_search, crossref_search (do NOT use arxiv_search)\n"
+            "   - Computer science, AI, physics, or math preprints -> use arxiv_search, openalex_search\n"
+            "   - General web / current industry trends -> use web_search\n"
+            "   - Exact DOI, journal, and publisher metadata -> use crossref_search\n"
+            "Examples:\n"
+            "- 'Latest cancer treatment research' -> tools: pubmed_search, openalex_search, crossref_search\n"
+            "- 'Latest developments in Agentic AI' -> tools: web_search, arxiv_search, openalex_search"
         )
 
     def _build_constrained_schema(self, max_tasks: int) -> dict:

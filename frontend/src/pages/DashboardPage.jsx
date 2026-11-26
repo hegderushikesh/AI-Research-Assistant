@@ -25,8 +25,13 @@ export function DashboardPage({
     tools,
     activeRun,
     loadingRun,
+    loadingReport,
     submitting,
     actionPending,
+    backendDisconnected,
+    streamStatus,
+    activeAgent,
+    activeTool,
     error,
     clearError,
     submitQuestion,
@@ -34,6 +39,7 @@ export function DashboardPage({
     savePlanEdits,
     approveRun,
     cancelRun,
+    refreshHistory,
   } = workspace
 
   if (loadingRun && !activeRun) {
@@ -48,13 +54,22 @@ export function DashboardPage({
   if (!activeRun) {
     return (
       <div className="space-y-4">
-        {healthError && (
+        {(healthError || backendDisconnected) && (
           <div
             role="alert"
-            className="mx-auto max-w-3xl rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
+            className="mx-auto max-w-3xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
           >
-            Backend API unreachable ({healthError}). Start FastAPI on port 8000 to generate plans
-            and run research.
+            <span>
+              Backend API unreachable ({healthError || 'connection failed'}). Start FastAPI on port
+              8000 and retry.
+            </span>
+            <button
+              type="button"
+              onClick={refreshHistory}
+              className="font-medium underline cursor-pointer"
+            >
+              Retry Connection
+            </button>
           </div>
         )}
 
@@ -139,12 +154,17 @@ export function DashboardPage({
             onApprove={approveRun}
             onCancel={cancelRun}
           />
-          <AgentActivityTimeline state={activeRun} />
+          <AgentActivityTimeline
+            state={activeRun}
+            streamStatus={streamStatus}
+            activeAgent={activeAgent}
+            activeTool={activeTool}
+          />
         </div>
       )}
 
       {(activeTab === 'all' || activeTab === 'report') && (
-        <FinalReportViewer report={activeRun.final_report} loading={isRunning} />
+        <FinalReportViewer report={activeRun.final_report} loading={isRunning || loadingReport} />
       )}
 
       {(activeTab === 'all' || activeTab === 'sources') && (

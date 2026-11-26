@@ -1,8 +1,9 @@
 """Endpoints for external research APIs and orchestrated multi-agent research runs."""
 
+import asyncio
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.agents.orchestrator import (
@@ -15,12 +16,16 @@ from app.core.config import Settings, get_settings
 from app.schemas.research import (
     ArxivSearchRequest,
     CrossrefSearchRequest,
+    OpenAlexSearchRequest,
+    PubMedSearchRequest,
     ResearchSearchResult,
     SemanticScholarSearchRequest,
     TavilySearchRequest,
 )
 from app.schemas.research_state import (
     ResearchPlanUpdateRequest,
+    ResearchProgressResponse,
+    ResearchReport,
     ResearchRunApproveRequest,
     ResearchRunCancelRequest,
     ResearchRunCreateRequest,
@@ -30,6 +35,8 @@ from app.schemas.research_state import (
 from app.services.arxiv_service import ArxivService, get_arxiv_service
 from app.services.crossref_service import CrossrefService, get_crossref_service
 from app.services.llm_service import LLMServiceError, OllamaLLMService, get_llm_service
+from app.services.openalex_service import OpenAlexService, get_openalex_service
+from app.services.pubmed_service import PubMedService, get_pubmed_service
 from app.services.research_http import ResearchAPIError
 from app.services.semantic_scholar_service import (
     SemanticScholarService,
@@ -156,6 +163,46 @@ async def search_crossref(
         _raise_http_for_research_error(exc)
 
 
+@router.post(
+    "/openalex",
+    response_model=ResearchSearchResult,
+    summary="Test OpenAlex Works Search API",
+)
+async def search_openalex(
+    request: OpenAlexSearchRequest,
+    service: OpenAlexService = Depends(get_openalex_service),
+) -> ResearchSearchResult:
+    """Run an independent OpenAlex search returning normalized ResearchSource items."""
+    try:
+        return await service.search(
+            query=request.query,
+            page=request.page,
+            per_page=request.per_page,
+        )
+    except ResearchAPIError as exc:
+        _raise_http_for_research_error(exc)
+
+
+@router.post(
+    "/pubmed",
+    response_model=ResearchSearchResult,
+    summary="Test PubMed E-utilities Search API",
+)
+async def search_pubmed(
+    request: PubMedSearchRequest,
+    service: PubMedService = Depends(get_pubmed_service),
+) -> ResearchSearchResult:
+    """Run an independent PubMed search returning normalized ResearchSource items."""
+    try:
+        return await service.search(
+            query=request.query,
+            max_results=request.max_results,
+            sort=request.sort,
+        )
+    except ResearchAPIError as exc:
+        _raise_http_for_research_error(exc)
+
+
 @router.get(
     "/tools",
     summary="List registered tools available for research plans",
@@ -167,6 +214,11 @@ def list_registered_tools(
     return [tool_def.model_dump() for tool_def in registry.get_tool_definitions()]
 
 
+@router.get(
+    "/history",
+    response_model=list[ResearchRunSummary],
+    summary="Retrieve previous research sessions",
+)
 @router.get(
     "/runs",
     response_model=list[ResearchRunSummary],
@@ -193,6 +245,11 @@ def list_research_runs(
 
 
 @router.post(
+    "",
+    response_model=ResearchState,
+    summary="Create a research session (planning phase, awaits approval)",
+)
+@router.post(
     "/runs",
     response_model=ResearchState,
     summary="Start a research run (planning phase, awaits user approval)",
@@ -214,6 +271,11 @@ async def start_research_run(
 
 
 @router.get(
+    "/{research_id}",
+    response_model=ResearchState,
+    summary="Retrieve research session details",
+)
+@router.get(
     "/runs/{research_id}",
     response_model=ResearchState,
     summary="Get shared ResearchState and progress updates",
@@ -229,6 +291,11 @@ def get_research_run(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.patch(
+    "/{research_id}/plan",
+    response_model=ResearchState,
+    summary="Edit a research plan prior to approval",
+)
 @router.patch(
     "/runs/{research_id}/plan",
     response_model=ResearchState,
@@ -250,6 +317,11 @@ async def update_research_plan(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@router.post(
+    "/{research_id}/approve",
+    response_model=ResearchState,
+    summary="Approve the research plan and execute workflow",
+)
 @router.post(
     "/runs/{research_id}/approve",
     response_model=ResearchState,
@@ -274,6 +346,11 @@ async def approve_research_run(
 
 
 @router.post(
+    "/{research_id}/cancel",
+    response_model=ResearchState,
+    summary="Cancel research execution",
+)
+@router.post(
     "/runs/{research_id}/cancel",
     response_model=ResearchState,
     summary="Cancel a pending or running research workflow",
@@ -296,32 +373,135 @@ async def cancel_research_run(
 
 
 @router.get(
+    "/{research_id}/progress",
+    response_model=ResearchProgressResponse,
+    summary="Retrieve current research execution progress",
+)
+def get_research_progress(
+    research_id: str,
+    orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+) -> ResearchProgressResponse:
+    """Return task progress, active counts, and timeline events."""
+    try:
+        state = orchestrator.get_state(research_id)
+    except ResearchRunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    total_tasks = len(state.research_plan.tasks) if state.research_plan else 0
+    completed_tasks = sum(
+        1
+        for rec in state.task_results.values()
+        if rec.status in {"completed", "failed", "cancelled"}
+    )
+    latest_event = state.progress_events[-1] if state.progress_events else None
+    progress_percent = (
+        latest_event.progress_percent
+        if latest_event
+        else (100.0 if state.current_execution_status == "completed" else 0.0)
+    )
+    return ResearchProgressResponse(
+        research_id=state.research_id,
+        current_execution_status=state.current_execution_status,
+        completed_tasks=completed_tasks,
+        total_tasks=total_tasks,
+        progress_percent=progress_percent,
+        total_tool_calls=state.total_tool_calls,
+        total_llm_iterations=state.total_llm_iterations,
+        duration_ms=state.duration_ms,
+        task_results=state.task_results,
+        errors=state.errors,
+        progress_events=state.progress_events,
+    )
+
+
+@router.get(
+    "/{research_id}/report",
+    response_model=ResearchReport,
+    summary="Retrieve the final research report",
+)
+def get_research_report(
+    research_id: str,
+    orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+) -> ResearchReport:
+    """Return the generated final report once available."""
+    try:
+        state = orchestrator.get_state(research_id)
+    except ResearchRunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if state.final_report is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Final report is not ready yet "
+                f"(current status: '{state.current_execution_status}')."
+            ),
+        )
+    return state.final_report
+
+
+@router.get(
+    "/{research_id}/stream",
+    summary="Stream live ProgressUpdate events via SSE",
+)
+@router.get(
     "/runs/{research_id}/stream",
     summary="Stream live ProgressUpdate events via SSE",
 )
 async def stream_research_progress(
     research_id: str,
+    request: Request,
+    last_event_id: int | None = None,
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
 ):
-    """Stream existing and live ProgressUpdate events for a research run."""
+    """Stream existing and live ProgressUpdate events via Server-Sent Events."""
     try:
         state = orchestrator.get_state(research_id)
         queue = orchestrator.subscribe(research_id)
     except ResearchRunNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    header_last_id = request.headers.get("last-event-id")
+    resume_after = last_event_id if last_event_id is not None else (
+        int(header_last_id) if header_last_id and header_last_id.isdigit() else 0
+    )
+
     async def event_stream():
+        last_sent_id = resume_after
         try:
             for existing in list(state.progress_events):
-                yield f"data: {json.dumps(existing.model_dump(mode='json'))}\n\n"
+                if existing.event_id <= last_sent_id:
+                    continue
+                last_sent_id = existing.event_id
+                yield f"id: {existing.event_id}\ndata: {json.dumps(existing.model_dump(mode='json'))}\n\n"
+
             if state.current_execution_status in {"completed", "failed", "cancelled"}:
                 return
+
             while True:
-                update = await queue.get()
+                if await request.is_disconnected():
+                    break
+                try:
+                    update = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+                    continue
+
                 if update is None:
                     break
-                yield f"data: {json.dumps(update.model_dump(mode='json'))}\n\n"
+                if update.event_id <= last_sent_id:
+                    continue
+                last_sent_id = update.event_id
+                yield f"id: {update.event_id}\ndata: {json.dumps(update.model_dump(mode='json'))}\n\n"
         finally:
             orchestrator.unsubscribe(research_id, queue)
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

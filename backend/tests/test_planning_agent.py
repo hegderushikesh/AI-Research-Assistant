@@ -89,8 +89,8 @@ async def test_planning_complex_research_question_with_dependencies():
             },
             {
                 "task_id": "task_2",
-                "description": "Search Semantic Scholar for citation impact of key RAG papers.",
-                "tool": "semantic_scholar_search",
+                "description": "Search OpenAlex for citation impact and institutions of key RAG papers.",
+                "tool": "openalex_search",
                 "priority": 2,
                 "depends_on": ["task_1"],
                 "status": "pending",
@@ -229,8 +229,8 @@ async def test_repairs_invalid_plan_on_retry():
         "tasks": [
             {
                 "task_id": "task_1",
-                "description": "Search Semantic Scholar for paper citations",
-                "tool": "semantic_scholar_search",
+                "description": "Search OpenAlex for paper citations",
+                "tool": "openalex_search",
                 "priority": 1,
                 "depends_on": [],
                 "status": "pending",
@@ -241,7 +241,7 @@ async def test_repairs_invalid_plan_on_retry():
     plan = await agent.create_plan("Find citations for GraphRAG")
 
     assert len(llm.calls) == 2
-    assert plan.tasks[0].tool == "semantic_scholar_search"
+    assert plan.tasks[0].tool == "openalex_search"
 
 
 def test_plan_review_approve_and_cancel_endpoints():

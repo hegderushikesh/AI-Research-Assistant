@@ -23,6 +23,7 @@ from app.schemas.research_state import (
     ResearchState,
     TaskExecutionRecord,
 )
+from app.services.deduplication_service import deduplicate_sources
 from app.services.llm_service import LLMServiceError, OllamaLLMService
 from app.tools.tool_registry import ToolRegistry
 
@@ -189,8 +190,14 @@ class AgentOrchestrator:
         state: ResearchState,
         message: str,
         *,
+        event: str = "progress",
+        agent: str | None = None,
+        tool: str | None = None,
         task_id: str | None = None,
         task_status: str | None = None,
+        sources_added: list[ResearchSource] | None = None,
+        findings_summary: list[str] | None = None,
+        error: str | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> ProgressUpdate:
         total_tasks = len(state.research_plan.tasks) if state.research_plan else 0
@@ -206,14 +213,21 @@ class AgentOrchestrator:
             progress_percent = 100.0
 
         update = ProgressUpdate(
+            event_id=len(state.progress_events) + 1,
+            event=event,
             research_id=state.research_id,
             status=state.current_execution_status,
             message=message,
+            agent=agent,
+            tool=tool,
             task_id=task_id,
             task_status=task_status,  # type: ignore[arg-type]
             completed_tasks=completed_tasks,
             total_tasks=total_tasks,
             progress_percent=progress_percent,
+            sources_added=sources_added or [],
+            findings_summary=findings_summary or [],
+            error=error,
         )
         state.progress_events.append(update)
         state.updated_at = datetime.now(timezone.utc)
@@ -258,6 +272,8 @@ class AgentOrchestrator:
         await self._emit_progress(
             state,
             "Planning research subtasks...",
+            event="agent_started",
+            agent="planning_agent",
             on_progress=on_progress,
         )
 
@@ -271,6 +287,9 @@ class AgentOrchestrator:
             await self._emit_progress(
                 state,
                 f"Planning failed: {exc}",
+                event="error",
+                agent="planning_agent",
+                error=str(exc),
                 on_progress=on_progress,
             )
             raise
@@ -298,6 +317,9 @@ class AgentOrchestrator:
         await self._emit_progress(
             state,
             "Research plan validated and awaiting user approval.",
+            event="plan_ready",
+            agent="planning_agent",
+            findings_summary=[f"{len(plan.tasks)} task(s) planned ({plan.complexity})"],
             on_progress=on_progress,
         )
         return state
@@ -372,28 +394,24 @@ class AgentOrchestrator:
             bg_task.cancel()
 
         logger.info("Research cancelled: research_id=%s note=%s", research_id, note)
-        await self._emit_progress(state, "Research cancelled by user.")
+        await self._emit_progress(
+            state,
+            "Research cancelled by user.",
+            event="research_cancelled",
+            error=note,
+        )
         return state
 
     def _add_unique_sources(
         self,
         state: ResearchState,
         new_sources: list[ResearchSource],
-    ) -> int:
-        """Append normalized sources to ResearchState while deduplicating URL/DOI/title."""
-        seen_keys = {
-            (src.source_type, src.url or src.doi or src.title.strip().lower())
-            for src in state.sources
-        }
-        added = 0
-        for src in new_sources:
-            key = (src.source_type, src.url or src.doi or src.title.strip().lower())
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            state.sources.append(src)
-            added += 1
-        return added
+    ) -> list[ResearchSource]:
+        """Append normalized sources using DOI, arXiv ID, PMID, and URL deduplication."""
+        before_count = len(state.sources)
+        merged, _ = deduplicate_sources([*state.sources, *new_sources])
+        state.sources = merged
+        return merged[before_count:]
 
     async def _execute_single_task(
         self,
@@ -423,6 +441,9 @@ class AgentOrchestrator:
         await self._emit_progress(
             state,
             f"Running {task.task_id} via {specialist.agent_name} ({task.tool})...",
+            event="agent_started",
+            agent=specialist.agent_name,
+            tool=task.tool,
             task_id=task.task_id,
             task_status="running",
             on_progress=on_progress,
@@ -460,9 +481,27 @@ class AgentOrchestrator:
 
             state.total_tool_calls += 1
             record.attempts = attempt
+            await self._emit_progress(
+                state,
+                f"Calling tool '{task.tool}' (attempt {attempt})...",
+                event="tool_called",
+                agent=specialist.agent_name,
+                tool=task.tool,
+                task_id=task.task_id,
+                task_status="running",
+                on_progress=on_progress,
+            )
 
             result = await specialist.execute_task(task, arguments)
             if result.success:
+                fallback_notice = (
+                    result.data.get("notice")
+                    if isinstance(result.data, dict) and result.data.get("available") is False
+                    else None
+                )
+                if fallback_notice and fallback_notice not in state.errors:
+                    state.errors.append(fallback_notice)
+
                 if isinstance(specialist, WebResearchAgent):
                     web_result, extra_llm = await specialist.process_task_result(
                         task=task,
@@ -473,6 +512,7 @@ class AgentOrchestrator:
                     state.total_llm_iterations += extra_llm
                     extracted = web_result.sources
                     stored_output = web_result.model_dump()
+                    summary_lines = [f.claim[:140] for f in web_result.findings[:3]]
                 elif isinstance(specialist, AcademicResearchAgent):
                     acad_result = specialist.process_task_result(
                         task=task,
@@ -482,11 +522,13 @@ class AgentOrchestrator:
                     )
                     extracted = acad_result.sources
                     stored_output = acad_result.model_dump()
+                    summary_lines = [p.source.title for p in acad_result.papers[:3]]
                 else:
                     extracted = _extract_sources_from_tool_output(result.data)
                     stored_output = result.data
+                    summary_lines = [s.title for s in extracted[:3]]
 
-                self._add_unique_sources(state, extracted)
+                added_sources = self._add_unique_sources(state, extracted)
                 task.status = "completed"
                 record.status = "completed"
                 record.output = stored_output
@@ -504,8 +546,13 @@ class AgentOrchestrator:
                 await self._emit_progress(
                     state,
                     f"Completed {task.task_id} ({record.sources_count} source(s)).",
+                    event="task_completed",
+                    agent=specialist.agent_name,
+                    tool=task.tool,
                     task_id=task.task_id,
                     task_status="completed",
+                    sources_added=added_sources,
+                    findings_summary=summary_lines,
                     on_progress=on_progress,
                 )
                 return
@@ -541,8 +588,12 @@ class AgentOrchestrator:
         await self._emit_progress(
             state,
             f"Task {task.task_id} failed: {last_error}",
+            event="error",
+            agent=specialist.agent_name,
+            tool=task.tool,
             task_id=task.task_id,
             task_status="failed",
+            error=last_error,
             on_progress=on_progress,
         )
 
@@ -563,6 +614,7 @@ class AgentOrchestrator:
             await self._emit_progress(
                 state,
                 f"Executing {len(plan.tasks)} planned task(s)...",
+                event="research_started",
                 on_progress=on_progress,
             )
 
@@ -632,6 +684,8 @@ class AgentOrchestrator:
             await self._emit_progress(
                 state,
                 f"Analyzing {len(state.sources)} collected source(s)...",
+                event="agent_started",
+                agent="analysis_agent",
                 on_progress=on_progress,
             )
             if state.total_llm_iterations < self.max_llm_iterations:
@@ -651,6 +705,14 @@ class AgentOrchestrator:
                     source_count_analyzed=len(state.sources),
                 )
             state.analysis = analysis
+            await self._emit_progress(
+                state,
+                f"Evidence analysis complete ({analysis.source_count_analyzed} source(s)).",
+                event="agent_completed",
+                agent="analysis_agent",
+                findings_summary=(analysis.common_findings or analysis.key_findings)[:3],
+                on_progress=on_progress,
+            )
 
             if self._is_cancelled(research_id):
                 state.current_execution_status = "cancelled"
@@ -662,6 +724,8 @@ class AgentOrchestrator:
             await self._emit_progress(
                 state,
                 "Generating grounded final research report...",
+                event="report_generation_started",
+                agent="report_generation_agent",
                 on_progress=on_progress,
             )
             if state.total_llm_iterations < self.max_llm_iterations:
@@ -690,12 +754,15 @@ class AgentOrchestrator:
 
             if self._is_cancelled(research_id):
                 state.current_execution_status = "cancelled"
+                terminal_event = "research_cancelled"
             elif not state.sources and all(
                 rec.status == "failed" for rec in state.task_results.values()
             ):
                 state.current_execution_status = "failed"
+                terminal_event = "research_failed"
             else:
                 state.current_execution_status = "completed"
+                terminal_event = "research_completed"
 
             state.duration_ms = round((time.perf_counter() - workflow_started) * 1000, 2)
             logger.info(
@@ -708,6 +775,9 @@ class AgentOrchestrator:
             await self._emit_progress(
                 state,
                 f"Research {state.current_execution_status} in {state.duration_ms} ms.",
+                event=terminal_event,
+                agent="report_generation_agent",
+                findings_summary=[report.title],
                 on_progress=on_progress,
             )
             return state
